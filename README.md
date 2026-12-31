@@ -22,12 +22,12 @@ python3 main.py
 Type a menu number. `b` goes back, `m` returns to the main menu, `0` is back in menus.
 Press Ctrl+C during the rest countdown to skip it.
 
-| Exercise   | Set input                   | Example    |
-| ---------- | --------------------------- | ---------- |
-| Weighted   | `weight reps [rpe] [w/d/f]` | `60 8 8.5` |
-| Bodyweight | added weight, then reps     | `0 12`     |
-| Assisted   | assistance, then reps       | `30 8`     |
-| Cardio     | `minutes [km] [rpe]`        | `25:30 5`  |
+| Exercise | Set input | Example |
+|---|---|---|
+| Weighted | `weight reps [rpe] [w/d/f]` | `60 8 8.5` |
+| Bodyweight | added weight, then reps | `0 12` |
+| Assisted | assistance, then reps | `30 8` |
+| Cardio | `minutes [km] [rpe]` | `25:30 5` |
 
 For a superset, add both exercises, choose **Superset**, pick the two, then log either one.
 A custom exercise is treated as cardio only if its name ends in `(Cardio)`.
@@ -45,3 +45,17 @@ python3 test_ironlog.py
 ## Limitations
 
 No sync, watch app or exercise instructions. Distance is in km only.
+
+## Project layout
+
+`main.py` starts the app. The code is in `ironlog/`:
+
+| Module | Job |
+|---|---|
+| `storage.py` | load and save the data file |
+| `ui.py` | colours, prompts, menus |
+| `stats.py` | units, set parsing, records |
+| `workout.py` | live logging and supersets |
+| `routines.py`, `editor.py` | routines and past workouts |
+| `exercises.py`, `data.py` | exercise search and library |
+| `tools.py` | progress, bodyweight, calculator, export, settings |
