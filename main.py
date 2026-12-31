@@ -96,15 +96,36 @@ def show(kg): return f"{round(kg * FACTOR[db['unit']], 1):g}"
 def to_kg(v): return v / FACTOR[db["unit"]]
 def e1rm(s): return s["w"] * (1 + s["r"] / 30) if s["r"] > 1 else s["w"]  # Epley
 def working(sets): return [s for s in sets if s["type"] != "W"]
-def volume(w): return sum(s["w"] * s["r"] for e in w["exercises"] for s in working(e["sets"]))
+def cardio(name): return name.endswith("(Cardio)")
+def assisted(name): return name.startswith("Assisted ")
+def volume(w):  # assistance isn't weight lifted, so it doesn't count
+    return sum(s["w"] * s["r"] for e in w["exercises"] if not assisted(e["name"]) for s in working(e["sets"]))
+
+def pace(s):
+    sec = round(s["r"] * 60 / s["km"])
+    return f"{sec // 60}:{sec % 60:02d}/km"
 
 def fmt(s):
+    if "km" in s:
+        return f"{s['r']:g} min" + (f", {s['km']:g} km, {pace(s)}" if s["km"] else "")
     tag = {"N": "", "W": " [warmup]", "D": " [drop]", "F": " [failure]"}[s["type"]]
     rpe = f" @RPE {s['rpe']:g}" if s.get("rpe") else ""
     return f"{show(s['w'])} {db['unit']} × {s['r']}{rpe}{tag}"
 
-def parse_set(parts):
+def parse_cardio(parts):
+    """'minutes|mm:ss [km] [rpe]'"""
+    if not 1 <= len(parts) <= 3: raise ValueError
+    m, _, sec = parts[0].partition(":")
+    mins = round(float(m) + float(sec or 0) / 60, 2)
+    km = float(parts[1]) if len(parts) > 1 else 0.0
+    rpe = float(parts[2]) if len(parts) > 2 else None
+    if not (0 < mins < 10000 and 0 <= km < 10000 and (rpe is None or 1 <= rpe <= 10)):
+        raise ValueError
+    return {"w": 0, "r": mins, "km": km, "rpe": rpe, "type": "N"}
+
+def parse_set(parts, name=""):
     """'weight reps [rpe] [w|d|f]' -> set dict, or raises ValueError."""
+    if cardio(name): return parse_cardio(parts)
     parts = list(parts)
     kind = parts.pop().upper() if parts and parts[-1] in ("w", "d", "f") else "N"
     if len(parts) not in (2, 3): raise ValueError
@@ -161,43 +182,69 @@ def rest(seconds):
         pass
     print("\r\033[K", end="")
 
+def pr_message(name, s, earlier):
+    past = [x for _, ss in history(name) for x in working(ss)]
+    if not history(name) or s["type"] == "W": return None
+    done = past + working(earlier)
+    if not done: return None
+    if cardio(name):
+        return "DISTANCE PR" if s.get("km", 0) > max(x.get("km", 0) for x in done) else None
+    if assisted(name):
+        low = min(x["w"] for x in done)
+        if s["w"] < low: return "LEAST ASSISTANCE PR"
+        return "REP PR" if s["w"] == low and s["r"] > max(x["r"] for x in done if x["w"] == low) else None
+    if s["w"] == 0:
+        reps = [x["r"] for x in done if x["w"] == 0]
+        return "REP PR" if reps and s["r"] > max(reps) else None
+    if s["w"] > max(x["w"] for x in done): return "WEIGHT PR"
+    return "ESTIMATED 1RM PR" if e1rm(s) > max(map(e1rm, done)) + 0.01 else None
+
 def log_exercise(ex):
-    name = ex["name"]
-    past = history(name)
-    head(name)
-    if past:
-        say("Last: " + ", ".join(fmt(s) for s in past[-1][1]), DIM)
-    say("Enter: weight reps [rpe] [w|d|f]   e.g. 60 8 8.5", DIM)
-    say("u = undo, r90 = rest 90s, blank = done. Bodyweight/cardio: weight 0, reps = count or minutes", DIM)
+    group = [ex]
+    if ex.get("ss"):
+        group = [e for e in db["active"]["exercises"] if e.get("ss") == ex["ss"]]
+    k, shown = group.index(ex), None
+    say("u = undo, r90 = rest 90s, blank = done", DIM)
     while True:
+        ex = group[k]; name = ex["name"]
+        if ex is not shown:
+            head(name); shown = ex
+            past = history(name)
+            if past: say("Last: " + ", ".join(fmt(x) for x in past[-1][1]), DIM)
+            say("minutes|mm:ss [km] [rpe]" if cardio(name) else
+                ("assistance" if assisted(name) else "weight") + " reps [rpe] [w|d|f]", DIM)
         parts = ask(f"set {len(ex['sets']) + 1}").lower().split()
-        if not parts:
-            return
-        if parts == ["u"]:
-            if ex["sets"]:
-                ex["sets"].pop(); save(); say("Removed last set.", DIM)
-            continue
+        if not parts: return
         try:
+            if parts == ["u"]:
+                if ex["sets"]: ex["sets"].pop(); save(); say("Removed last set.", DIM)
+                continue
             if len(parts) == 1 and parts[0].startswith("r"):
                 db["rest"] = max(0, int(parts[0][1:])); save(); continue
-            s = parse_set(parts)
-        except (ValueError, IndexError):
+            new = parse_set(parts, name)
+        except ValueError:
             say("Didn't understand that.", RED); continue
-        w, r, kind = s["w"], s["r"], s["type"]
-        top, rm = best(name)
-        earlier = working(ex["sets"])
-        ex["sets"].append(s); save()
-        say("✔ " + fmt(s), RED)
-        if kind != "W" and past:
-            if w == 0:
-                reps = [x["r"] for _, ss in past for x in working(ss) if x["w"] == 0]
-                reps += [x["r"] for x in earlier if x["w"] == 0]
-                if reps and r > max(reps): say("★ REP PR", RED + B)
-            elif w > max([top] + [x["w"] for x in earlier]):
-                say("★ WEIGHT PR", RED + B)
-            elif e1rm(s) > max([rm] + [e1rm(x) for x in earlier]) + 0.01:
-                say("★ ESTIMATED 1RM PR", RED + B)
-        rest(db["rest"])
+        msg = pr_message(name, new, ex["sets"])
+        ex["sets"].append(new); save()
+        say("✔ " + fmt(new), RED)
+        if msg: say("★ " + msg, RED + B)
+        if k == len(group) - 1 and not cardio(name): rest(db["rest"])
+        k = (k + 1) % len(group)
+
+def superset(exs):
+    names = [e["name"] for e in exs]
+    a = menu("Superset: first exercise", names)
+    if a is None: return
+    b = menu("Pair with (same one = unlink)", names)
+    if b is None: return
+    if a == b:
+        exs[a].pop("ss", None)
+    else:
+        group = exs[a].get("ss") or max([e.get("ss", 0) for e in exs]) + 1
+        exs[a]["ss"] = exs[b]["ss"] = group
+    for e in exs:  # drop groups of one
+        if e.get("ss") and sum(x.get("ss") == e["ss"] for x in exs) < 2: del e["ss"]
+    save()
 
 def workout(routine=None):
     a = db["active"]
@@ -207,8 +254,8 @@ def workout(routine=None):
              "exercises": [{"name": n, "sets": []} for n in db["routines"].get(routine, [])]}
         save()
     while True:
-        items = [f"{e['name']}  {DIM}{len(e['sets'])} sets{FG}" for e in a["exercises"]]
-        i = menu(a["name"] + " (0 = pause)", items + ["+ Add exercise", "Add note", "FINISH", "Discard"])
+        items = [(f"[SS{e['ss']}] " if e.get("ss") else "") + f"{e['name']}  {DIM}{len(e['sets'])} sets{FG}" for e in a["exercises"]]
+        i = menu(a["name"] + " (0 = pause)", items + ["+ Add exercise", "Add note", "FINISH", "Discard", "Superset"])
         n = len(items)
         if i is None:
             return
@@ -230,6 +277,8 @@ def workout(routine=None):
                 db["workouts"].append(a); db["active"] = None; save()
                 say(f"Done: {a['minutes']} min, {summary(a)}", RED + B)
                 return
+            elif i == n + 4:
+                superset(a["exercises"])
             elif ask("type yes to discard") == "yes":
                 db["active"] = None; save(); return
         except Back:
@@ -312,21 +361,22 @@ def summary(w):
     return text + (f", {reps} bodyweight reps" if reps else "")
 
 def edit_sets(w, ex):
-    while ex["sets"] or ask("no sets left. type yes to remove exercise") != "yes":
+    while True:
         i = menu(ex["name"], [fmt(x) for x in ex["sets"]] + ["+ Add set"])
-        if i is None: return
+        if i is None: break
         try:
-            text = ask("weight reps [rpe] [w|d|f], or del").lower()
+            text = ask("minutes [km] [rpe], or del" if cardio(ex["name"]) else "weight reps [rpe] [w|d|f], or del").lower()
             if text == "del":
                 if i < len(ex["sets"]): ex["sets"].pop(i)
             elif text:
-                ex["sets"][i:i + 1] = [parse_set(text.split())]
+                ex["sets"][i:i + 1] = [parse_set(text.split(), ex["name"])]
             save()
         except ValueError:
             say("Didn't understand that.", RED)
         except Back:
             continue
-    w["exercises"].remove(ex); save()
+    if not ex["sets"]:
+        w["exercises"].remove(ex); save()
 
 def edit_workout(w):
     while True:
@@ -345,7 +395,6 @@ def edit_workout(w):
                     ex = {"name": name, "sets": []}
                     w["exercises"].append(ex)
                     edit_sets(w, ex)
-                    if not ex["sets"] and ex in w["exercises"]: w["exercises"].remove(ex)
             elif i == n + 1:
                 w["name"] = ask("new name") or w["name"]
             elif i == n + 2:
@@ -356,13 +405,29 @@ def edit_workout(w):
         except Back:
             continue
 
+def add_past():
+    try:
+        day = datetime.strptime(ask("date YYYY-MM-DD"), "%Y-%m-%d")
+        if day > datetime.now(): raise ValueError
+    except ValueError:
+        say("Use a real date that isn't in the future.", RED); return
+    w = {"name": ask("workout name") or "Workout", "date": day.isoformat(timespec="minutes"),
+         "notes": "", "exercises": [], "minutes": int(number("duration in minutes", 0))}
+    db["workouts"].append(w)
+    db["workouts"].sort(key=lambda x: x["date"])
+    try:
+        edit_workout(w)
+    finally:  # never keep an empty workout
+        if w in db["workouts"] and not w["exercises"]: db["workouts"].remove(w)
+        save()
+
 def show_history():
     while True:
         recent = db["workouts"][::-1][:30]
-        i = menu("History (newest 30)", [f"{w['date'][:10]}  {w['name']}  {w['minutes']} min" for w in recent])
+        i = menu("History (newest 30)", [f"{w['date'][:10]}  {w['name']}  {w['minutes']} min" for w in recent] + ["+ Add past workout"])
         if i is None: return
         try:
-            edit_workout(recent[i])
+            edit_workout(recent[i]) if i < len(recent) else add_past()
         except Back:
             continue
 
@@ -378,6 +443,15 @@ def progress():
     rows = [(d, working(s)) for d, s in history(name) if working(s)]
     if not rows:
         say("No history yet.", DIM); return
+    if cardio(name):
+        chart("Distance (km)", [(d, sum(x.get("km", 0) for x in ss)) for d, ss in rows], False)
+        timed = [x for _, ss in rows for x in ss if x.get("km")]
+        if timed: say("Best pace " + pace(min(timed, key=lambda x: x["r"] / x["km"])), RED + B)
+        return
+    if assisted(name):
+        chart("Lowest assistance (less is better)", [(d, min(x["w"] for x in ss)) for d, ss in rows])
+        chart("Total reps", [(d, sum(x["r"] for x in ss)) for d, ss in rows], False)
+        return
     if by_reps(name):
         chart("Total reps / minutes", [(d, sum(x["r"] for x in ss)) for d, ss in rows], False)
         chart("Best set", [(d, max(x["r"] for x in ss)) for d, ss in rows], False)
@@ -390,10 +464,54 @@ def progress():
     chart("Volume", [(d, sum(x["w"] * x["r"] for x in s)) for d, s in rows])
 
 def body():
-    v = number(f"bodyweight in {db['unit']} (blank = just view)")
-    if v:
-        db["body"].append([datetime.now().date().isoformat(), to_kg(v)]); save()
-    chart("Bodyweight", db["body"])
+    while True:
+        chart("Bodyweight", db["body"])
+        recent = db["body"][::-1][:20]
+        i = menu("Entries", ["+ Log today"] + [f"{d}  {show(v)} {db['unit']}" for d, v in recent])
+        if i is None: return
+        if i == 0:
+            v = number(f"bodyweight in {db['unit']}")
+            if v: db["body"].append([datetime.now().date().isoformat(), to_kg(v)])
+        else:
+            entry = recent[i - 1]
+            text = ask("new weight, or del").lower()
+            if text == "del": db["body"].remove(entry)
+            else:
+                try:
+                    v = float(text)
+                    if not 0 < v < 1000: raise ValueError
+                    entry[1] = to_kg(v)
+                except ValueError:
+                    say("Unchanged.", DIM)
+        save()
+
+def rename_exercise(old, new):
+    db["custom"][new] = db["custom"].pop(old)
+    sessions = db["workouts"] + ([db["active"]] if db["active"] else [])
+    for w in sessions:
+        for e in w["exercises"]:
+            if e["name"] == old: e["name"] = new
+    for r in db["routines"].values():
+        r[:] = [new if n == old else n for n in r]
+
+def my_exercises():
+    while True:
+        names = list(db["custom"])
+        i = menu("My exercises", names)
+        if i is None: return
+        try:
+            j = menu(names[i], ["Rename", "Change muscle group", "Delete"])
+            if j == 0:
+                new = ask("new name")
+                if new in library(): say("That name is taken.", RED)
+                elif new: rename_exercise(names[i], new)
+            elif j == 1:
+                db["custom"][names[i]] = ask("muscle group") or db["custom"][names[i]]
+            elif j == 2 and ask("type yes (history is kept)") == "yes":
+                del db["custom"][names[i]]
+            save()
+        except Back:
+            continue
 
 def calculator():
     target = number(f"target weight ({db['unit']})")
@@ -411,11 +529,11 @@ def export():
     path = Path("ironlog_export.csv").resolve()
     with path.open("w", newline="", encoding="utf-8") as f:
         out = csv.writer(f)
-        out.writerow(["date", "workout", "exercise", "set", "weight_" + db["unit"], "reps", "rpe", "type"])
+        out.writerow(["date", "workout", "exercise", "set", "weight_" + db["unit"], "reps", "rpe", "type", "km"])
         for w in db["workouts"]:
             for e in w["exercises"]:
                 for i, s in enumerate(e["sets"], 1):
-                    out.writerow([w["date"], w["name"], e["name"], i, show(s["w"]), s["r"], s["rpe"], s["type"]])
+                    out.writerow([w["date"], w["name"], e["name"], i, show(s["w"]), s["r"], s["rpe"], s["type"], s.get("km", "")])
     say(f"Saved {path}", RED)
 
 def settings():
@@ -425,10 +543,10 @@ def settings():
     save()
 
 def main():
-    actions = [workout, routines, show_history, progress, body, calculator, export, settings]
+    actions = [workout, routines, show_history, progress, body, calculator, export, settings, my_exercises]
     while True:
         labels = ["Resume workout" if db["active"] else "Start empty workout", "Routines", "History",
-                  "Progress & PRs", "Bodyweight", "Plate & warmup calculator", "Export CSV", "Settings"]
+                  "Progress & PRs", "Bodyweight", "Plate & warmup calculator", "Export CSV", "Settings", "My exercises"]
         try:
             i = menu("Ironlog", labels)
             if i is None: break
